@@ -272,8 +272,10 @@ BitnetTestResult run_bitnet_matmul_test(distributed::MeshDevice& mesh_device, co
     result.max_n_tiles_per_core = max_n_tiles_per_core;
 
     const uint64_t c2_bytes = static_cast<uint64_t>(max_n_tiles_per_core) * K_TILES * int8_tile_size;
+    // В Decode-режиме c_1 = K_TILES * int8_tile_size (весь вектор активаций); в Prefill = 8 тайлов
+    const uint64_t c1_bytes = (M_TILES == 1) ? static_cast<uint64_t>(K_TILES) * int8_tile_size : 8ull * int8_tile_size;
     const uint64_t cb_total_bytes =
-        2ull * packed_tile_size + 8ull * int8_tile_size + c2_bytes + 2ull * int32_tile_size;
+        2ull * packed_tile_size + c1_bytes + c2_bytes + 2ull * int32_tile_size;
 
     std::cout << "Multi-core Work Split:" << std::endl;
     std::cout << "  - Compute grid:         " << compute_grid.x << " x " << compute_grid.y << std::endl;
@@ -310,93 +312,234 @@ BitnetTestResult run_bitnet_matmul_test(distributed::MeshDevice& mesh_device, co
         distributed::DeviceLocalBufferConfig{.page_size = int32_tile_size, .buffer_type = BufferType::DRAM},
         &mesh_device);
 
-    // Circular Buffers выделяются на all_cores, а размер c_2 зависит только от max_n_tiles_per_core!
-    std::cout << "Setting up circular buffers..." << std::endl;
-    CreateCircularBuffer(
-        program,
-        all_cores,
-        CircularBufferConfig(2 * packed_tile_size, {{tt::CBIndex::c_0, tt::DataFormat::UInt32}})
-            .set_page_size(tt::CBIndex::c_0, packed_tile_size));
+    // --- Decode (M=1) multicast path vs Prefill path ---
+    const bool is_decode_mcast = (M_TILES == 1 && num_cores > 1);
 
-    CreateCircularBuffer(
-        program,
-        all_cores,
-        CircularBufferConfig(8 * int8_tile_size, {{tt::CBIndex::c_1, tt::DataFormat::Int8}})
-            .set_page_size(tt::CBIndex::c_1, int8_tile_size));
-
-    CreateCircularBuffer(
-        program,
-        all_cores,
-        CircularBufferConfig(c2_bytes, {{tt::CBIndex::c_2, tt::DataFormat::Int8}})
-            .set_page_size(tt::CBIndex::c_2, int8_tile_size));
-
-    CreateCircularBuffer(
-        program,
-        all_cores,
-        CircularBufferConfig(2 * int32_tile_size, {{tt::CBIndex::c_16, tt::DataFormat::Int32}})
-            .set_page_size(tt::CBIndex::c_16, int32_tile_size));
-
-    std::cout << "Creating kernels..." << std::endl;
     std::vector<uint32_t> reader_compile_time_args;
     TensorAccessorArgs(*src_packed_buffer).append_to(reader_compile_time_args);
     TensorAccessorArgs(*src_act_buffer).append_to(reader_compile_time_args);
 
-    auto reader = CreateKernel(
-        program,
-        OVERRIDE_KERNEL_PREFIX "bitnet_simple/kernels/dataflow/read_packed.cpp",
-        all_cores,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = NOC::RISCV_0_default,
-            .compile_args = reader_compile_time_args});
-
     std::vector<uint32_t> writer_compile_time_args;
     TensorAccessorArgs(*dst_out_buffer).append_to(writer_compile_time_args);
 
-    auto writer = CreateKernel(
-        program,
-        OVERRIDE_KERNEL_PREFIX "bitnet_simple/kernels/dataflow/write_unpacked.cpp",
-        all_cores,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_1,
-            .noc = NOC::RISCV_1_default,
-            .compile_args = writer_compile_time_args});
+    KernelHandle reader;
+    KernelHandle writer;
+    KernelHandle compute;
 
-    auto compute = CreateKernel(
-        program,
-        OVERRIDE_KERNEL_PREFIX "bitnet_simple/kernels/compute/ternary_unpack.cpp",
-        all_cores,
-        ComputeConfig{.fp32_dest_acc_en = true, .dst_full_sync_en = true});
+    if (is_decode_mcast) {
+        // =====================================================================
+        // DECODE PATH: NoC Multicast (M_TILES = 1, multi-core)
+        // Ядро {0, 0} (Sender) читает активации один раз и рассылает их
+        // по 2D-шине NoC всем ядрам bounding box через аппаратные семафоры.
+        // =====================================================================
+        CoreRange mcast_box = all_cores.bounding_box();
+        CoreRangeSet mcast_core_set(mcast_box);
+        const uint32_t num_mcast_dests = mcast_box.size();
 
-    // Раздаём индивидуальные RuntimeArgs каждому активному ядру
-    auto cores = corerange_to_cores(all_cores, num_cores, /*row_wise=*/true);
-    uint32_t current_n_offset = 0;
+        CoreCoord sender_logical = mcast_box.start_coord;
+        CoreCoord sender_phys = mesh_device.worker_core_from_logical_core(sender_logical);
+        CoreCoord mcast_start_phys = mesh_device.worker_core_from_logical_core(mcast_box.start_coord);
+        CoreCoord mcast_end_phys = mesh_device.worker_core_from_logical_core(mcast_box.end_coord);
 
-    for (const auto& core : cores) {
-        uint32_t core_n_tiles = 0;
-        if (core_group_1.contains(core)) {
-            core_n_tiles = n_tiles_group_1;
-        } else if (core_group_2.contains(core)) {
-            core_n_tiles = n_tiles_group_2;
-        } else {
-            TT_THROW("Core not in any work group!");
-        }
+        // INVALID = 0, VALID = 1 (hostdevcommon/common_values.hpp)
+        uint32_t sem_ready_id = CreateSemaphore(program, mcast_core_set, 0);
+        uint32_t sem_valid_id = CreateSemaphore(program, mcast_core_set, 0);
 
-        SetRuntimeArgs(
+        std::cout << "Decode Multicast Setup:" << std::endl;
+        std::cout << "  - Mcast box:            {" << mcast_box.start_coord.x << "," << mcast_box.start_coord.y
+                  << "} -> {" << mcast_box.end_coord.x << "," << mcast_box.end_coord.y << "}" << std::endl;
+        std::cout << "  - Num mcast dests:      " << num_mcast_dests << std::endl;
+        std::cout << "  - Sender logical:       {" << sender_logical.x << "," << sender_logical.y << "}" << std::endl;
+        std::cout << "  - Sender phys:          {" << sender_phys.x << "," << sender_phys.y << "}" << std::endl;
+        std::cout << "  - Mcast start phys:     {" << mcast_start_phys.x << "," << mcast_start_phys.y << "}" << std::endl;
+        std::cout << "  - Mcast end phys:       {" << mcast_end_phys.x << "," << mcast_end_phys.y << "}" << std::endl;
+        std::cout << std::endl;
+
+        // c_1 = весь вектор активаций [1 x K] целиком
+        const uint64_t c1_decode_bytes = static_cast<uint64_t>(K_TILES) * int8_tile_size;
+
+        std::cout << "Setting up circular buffers (decode mcast)..." << std::endl;
+        CreateCircularBuffer(
             program,
-            reader,
-            core,
-            {src_packed_buffer->address(),
-             src_act_buffer->address(),
-             M_TILES,
-             K_TILES,
-             core_n_tiles,
-             current_n_offset});
-        SetRuntimeArgs(program, compute, core, {M_TILES, K_TILES, core_n_tiles});
-        SetRuntimeArgs(
-            program, writer, core, {dst_out_buffer->address(), M_TILES, core_n_tiles, current_n_offset, N_TILES});
+            mcast_core_set,
+            CircularBufferConfig(2 * packed_tile_size, {{tt::CBIndex::c_0, tt::DataFormat::UInt32}})
+                .set_page_size(tt::CBIndex::c_0, packed_tile_size));
 
-        current_n_offset += core_n_tiles;
+        CreateCircularBuffer(
+            program,
+            mcast_core_set,
+            CircularBufferConfig(c1_decode_bytes, {{tt::CBIndex::c_1, tt::DataFormat::Int8}})
+                .set_page_size(tt::CBIndex::c_1, int8_tile_size));
+
+        CreateCircularBuffer(
+            program,
+            mcast_core_set,
+            CircularBufferConfig(c2_bytes, {{tt::CBIndex::c_2, tt::DataFormat::Int8}})
+                .set_page_size(tt::CBIndex::c_2, int8_tile_size));
+
+        CreateCircularBuffer(
+            program,
+            mcast_core_set,
+            CircularBufferConfig(2 * int32_tile_size, {{tt::CBIndex::c_16, tt::DataFormat::Int32}})
+                .set_page_size(tt::CBIndex::c_16, int32_tile_size));
+
+        std::cout << "Creating kernels (decode mcast)..." << std::endl;
+        reader = CreateKernel(
+            program,
+            OVERRIDE_KERNEL_PREFIX "bitnet_simple/kernels/dataflow/read_packed_mcast.cpp",
+            mcast_core_set,
+            DataMovementConfig{
+                .processor = DataMovementProcessor::RISCV_0,
+                .noc = NOC::RISCV_0_default,
+                .compile_args = reader_compile_time_args});
+
+        writer = CreateKernel(
+            program,
+            OVERRIDE_KERNEL_PREFIX "bitnet_simple/kernels/dataflow/write_unpacked.cpp",
+            mcast_core_set,
+            DataMovementConfig{
+                .processor = DataMovementProcessor::RISCV_1,
+                .noc = NOC::RISCV_1_default,
+                .compile_args = writer_compile_time_args});
+
+        compute = CreateKernel(
+            program,
+            OVERRIDE_KERNEL_PREFIX "bitnet_simple/kernels/compute/ternary_unpack_decode.cpp",
+            mcast_core_set,
+            ComputeConfig{.fp32_dest_acc_en = true, .dst_full_sync_en = true});
+
+        // Раздаём RuntimeArgs всем ядрам в mcast-прямоугольнике
+        // Ядра вне all_cores получат core_n_tiles = 0 и будут только участвовать в mcast
+        auto mcast_cores = corerange_to_cores(mcast_core_set, num_mcast_dests, /*row_wise=*/true);
+        uint32_t current_n_offset = 0;
+
+        for (const auto& core : mcast_cores) {
+            uint32_t core_n_tiles = 0;
+            if (core_group_1.contains(core)) {
+                core_n_tiles = n_tiles_group_1;
+            } else if (core_group_2.contains(core)) {
+                core_n_tiles = n_tiles_group_2;
+            }
+
+            uint32_t is_sender = (core == sender_logical) ? 1 : 0;
+
+            SetRuntimeArgs(
+                program,
+                reader,
+                core,
+                {src_packed_buffer->address(),
+                 src_act_buffer->address(),
+                 K_TILES,
+                 core_n_tiles,
+                 current_n_offset,
+                 is_sender,
+                 static_cast<uint32_t>(sender_phys.x),
+                 static_cast<uint32_t>(sender_phys.y),
+                 static_cast<uint32_t>(mcast_start_phys.x),
+                 static_cast<uint32_t>(mcast_start_phys.y),
+                 static_cast<uint32_t>(mcast_end_phys.x),
+                 static_cast<uint32_t>(mcast_end_phys.y),
+                 num_mcast_dests,
+                 sem_ready_id,
+                 sem_valid_id});
+            SetRuntimeArgs(program, compute, core, {M_TILES, K_TILES, core_n_tiles});
+            SetRuntimeArgs(
+                program,
+                writer,
+                core,
+                {dst_out_buffer->address(), M_TILES, core_n_tiles, current_n_offset, N_TILES});
+
+            if (core_n_tiles > 0) {
+                current_n_offset += core_n_tiles;
+            }
+        }
+    } else {
+        // =====================================================================
+        // PREFILL PATH (M > 1) or single-core Decode: обычное чтение из DRAM
+        // =====================================================================
+        std::cout << "Setting up circular buffers..." << std::endl;
+        CreateCircularBuffer(
+            program,
+            all_cores,
+            CircularBufferConfig(2 * packed_tile_size, {{tt::CBIndex::c_0, tt::DataFormat::UInt32}})
+                .set_page_size(tt::CBIndex::c_0, packed_tile_size));
+
+        CreateCircularBuffer(
+            program,
+            all_cores,
+            CircularBufferConfig(8 * int8_tile_size, {{tt::CBIndex::c_1, tt::DataFormat::Int8}})
+                .set_page_size(tt::CBIndex::c_1, int8_tile_size));
+
+        CreateCircularBuffer(
+            program,
+            all_cores,
+            CircularBufferConfig(c2_bytes, {{tt::CBIndex::c_2, tt::DataFormat::Int8}})
+                .set_page_size(tt::CBIndex::c_2, int8_tile_size));
+
+        CreateCircularBuffer(
+            program,
+            all_cores,
+            CircularBufferConfig(2 * int32_tile_size, {{tt::CBIndex::c_16, tt::DataFormat::Int32}})
+                .set_page_size(tt::CBIndex::c_16, int32_tile_size));
+
+        std::cout << "Creating kernels..." << std::endl;
+        reader = CreateKernel(
+            program,
+            OVERRIDE_KERNEL_PREFIX "bitnet_simple/kernels/dataflow/read_packed.cpp",
+            all_cores,
+            DataMovementConfig{
+                .processor = DataMovementProcessor::RISCV_0,
+                .noc = NOC::RISCV_0_default,
+                .compile_args = reader_compile_time_args});
+
+        writer = CreateKernel(
+            program,
+            OVERRIDE_KERNEL_PREFIX "bitnet_simple/kernels/dataflow/write_unpacked.cpp",
+            all_cores,
+            DataMovementConfig{
+                .processor = DataMovementProcessor::RISCV_1,
+                .noc = NOC::RISCV_1_default,
+                .compile_args = writer_compile_time_args});
+
+        compute = CreateKernel(
+            program,
+            OVERRIDE_KERNEL_PREFIX "bitnet_simple/kernels/compute/ternary_unpack.cpp",
+            all_cores,
+            ComputeConfig{.fp32_dest_acc_en = true, .dst_full_sync_en = true});
+
+        // Раздаём индивидуальные RuntimeArgs каждому активному ядру
+        auto cores = corerange_to_cores(all_cores, num_cores, /*row_wise=*/true);
+        uint32_t current_n_offset = 0;
+
+        for (const auto& core : cores) {
+            uint32_t core_n_tiles = 0;
+            if (core_group_1.contains(core)) {
+                core_n_tiles = n_tiles_group_1;
+            } else if (core_group_2.contains(core)) {
+                core_n_tiles = n_tiles_group_2;
+            } else {
+                TT_THROW("Core not in any work group!");
+            }
+
+            SetRuntimeArgs(
+                program,
+                reader,
+                core,
+                {src_packed_buffer->address(),
+                 src_act_buffer->address(),
+                 M_TILES,
+                 K_TILES,
+                 core_n_tiles,
+                 current_n_offset});
+            SetRuntimeArgs(program, compute, core, {M_TILES, K_TILES, core_n_tiles});
+            SetRuntimeArgs(
+                program,
+                writer,
+                core,
+                {dst_out_buffer->address(), M_TILES, core_n_tiles, current_n_offset, N_TILES});
+
+            current_n_offset += core_n_tiles;
+        }
     }
 
     std::cout << "Uploading input data to device..." << std::endl;

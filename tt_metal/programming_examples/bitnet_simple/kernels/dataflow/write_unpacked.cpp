@@ -8,6 +8,10 @@ void kernel_main() {
     const uint32_t start_n_tile  = get_arg_val<uint32_t>(3); // Начальный столбец ядра
     const uint32_t total_N_tiles = get_arg_val<uint32_t>(4); // Общее число столбцов N в выходной матрице
 
+    if (core_n_tiles == 0) {
+        return;
+    }
+
     constexpr uint32_t cb_out = tt::CBIndex::c_16;
     constexpr uint32_t out_tile_bytes = 4096; // Int32 (1024 * 4)
 
